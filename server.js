@@ -91,8 +91,20 @@ async function readText(filePath) {
 }
 
 async function readState(jobDir) {
+  const statePath = path.join(jobDir, STATE_FILE);
+  if (!(await fsp.stat(statePath)).isFile()) {
+    throw new Error('state.json must be a regular file');
+  }
+  const state = JSON.parse(await fsp.readFile(statePath, 'utf8'));
+  if (!['queued', 'running', 'completed', 'failed', 'cancelled'].includes(state?.status)) {
+    throw new Error('state.json has a missing or invalid task status');
+  }
+  return state;
+}
+
+async function readStateIfValid(jobDir) {
   try {
-    return JSON.parse(await fsp.readFile(path.join(jobDir, STATE_FILE), 'utf8'));
+    return await readState(jobDir);
   } catch {
     return null;
   }
@@ -139,21 +151,31 @@ async function terminateProcessTree(task, platform = process.platform) {
   signalIfAlive(-task.pid, 'SIGKILL');
 }
 
+function positiveIntegerSetting(env, name, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+  const value = Number(env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    const upperBound = maximum === Number.MAX_SAFE_INTEGER ? '' : ` no greater than ${maximum}`;
+    throw new Error(`${name} must be a positive integer${upperBound}`);
+  }
+  return value;
+}
+
 function createApp(options = {}) {
   const rootDir = options.rootDir || __dirname;
   const platform = options.platform || process.platform;
   const env = options.env || process.env;
   const authenticate = createTokenAuth(env);
   const jobsDir = path.resolve(options.jobsDir || env.JOBS_DIR || path.join(rootDir, 'jobs'));
-  const maxConcurrentTasks = Number(env.MAX_CONCURRENT_TASKS ?? 2);
-  if (!Number.isSafeInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) {
-    throw new Error('MAX_CONCURRENT_TASKS must be a positive integer');
-  }
+  const maxConcurrentTasks = positiveIntegerSetting(env, 'MAX_CONCURRENT_TASKS', 2);
+  const maxQueuedTasks = positiveIntegerSetting(env, 'MAX_QUEUED_TASKS', 20);
+  // Node timers accept signed 32-bit delays in milliseconds.
+  const maxTaskRuntimeSeconds = positiveIntegerSetting(env, 'MAX_TASK_RUNTIME_SECONDS', 3600, 2147483);
   const tasks = new Map();
   const queue = [];
   const active = new Set();
   const cancellations = new Map();
   const admissions = new Set();
+  let preparing = 0;
   let stopping = false;
   let shutdownPromise;
   const app = express();
@@ -165,16 +187,19 @@ function createApp(options = {}) {
     for (const id of await fsp.readdir(jobsDir)) {
       if (!TASK_ID_RE.test(id)) continue;
       const dir = path.join(jobsDir, id);
-      const state = await readState(dir);
-      if (!state) throw new Error(`Cannot recover task state: ${dir}`);
-      const task = { ...state, id, dir, child: null };
-      tasks.set(id, task);
-      if (['running', 'queued'].includes(task.status)) {
-        task.error = `Interrupted by server restart (previously ${task.status}); resubmit explicitly`;
-        task.status = 'failed';
-        task.finishedAt = nowIso();
-        // Never signal a persisted PID: it can belong to an unrelated process.
-        await writeState(task);
+      try {
+        const state = await readState(dir);
+        const task = { ...state, id, dir, child: null };
+        tasks.set(id, task);
+        if (['running', 'queued'].includes(task.status)) {
+          task.error = `Interrupted by server restart (previously ${task.status}); resubmit explicitly`;
+          task.status = 'failed';
+          task.finishedAt = nowIso();
+          // Never signal a persisted PID: it can belong to an unrelated process.
+          await writeState(task);
+        }
+      } catch (error) {
+        console.error(`Cannot recover task ${id}: ${error.message}`);
       }
     }
   })();
@@ -225,12 +250,24 @@ function createApp(options = {}) {
     });
 
     let spawnError = null;
+    const runtimeTimer = setTimeout(() => {
+      if (task.status !== 'running') return;
+      cancelTask(task, 'failed', `Task exceeded the runtime limit of ${maxTaskRuntimeSeconds} s`)
+        .catch((error) => console.error(`Task timeout failed for ${task.id}: ${error.message}`));
+    }, maxTaskRuntimeSeconds * 1000);
+    runtimeTimer.unref();
     child.once('error', (error) => { spawnError = error; });
     child.once('close', (code, signal) => {
+      clearTimeout(runtimeTimer);
       // Keep the slot occupied until cancellation and state/log flushing finish.
       (async () => {
-        await cancellations.get(task.id);
         await new Promise((resolve) => logStream.end(resolve));
+        const termination = cancellations.get(task.id);
+        if (termination) {
+          await termination.catch((error) => {
+            console.error(`Task cancellation or timeout failed for ${task.id}: ${error.message}`);
+          });
+        }
         task.exitCode = code;
         task.signal = signal;
         if (task.status === 'running') {
@@ -242,15 +279,19 @@ function createApp(options = {}) {
         await finishTask(task, {});
       })().catch((error) => {
         task.status = 'failed';
-        task.error = `Finalization failed: ${error.message}`;
-        console.error(task.id, task.error);
+        const message = `Finalization failed: ${error.message}`;
+        task.error ||= message;
+        console.error(task.id, message);
       }).finally(() => {
         active.delete(task.id);
         cancellations.delete(task.id);
         schedule();
       });
     });
-    await writeState(task);
+    // Once the child is registered, its close handler owns finalization.
+    await writeState(task)
+      .catch((error) => cancelTask(task, 'failed', error.message))
+      .catch((error) => console.error(`Task startup failed for ${task.id}: ${error.message}`));
   }
 
   function schedule() {
@@ -276,10 +317,18 @@ function createApp(options = {}) {
     if (!['queued', 'running'].includes(task.status)) return Promise.resolve();
     const wasRunning = task.status === 'running';
     Object.assign(task, { status, error, finishedAt: nowIso() });
+    if (!wasRunning) {
+      const index = queue.indexOf(task);
+      if (index !== -1) queue.splice(index, 1);
+    }
     const pending = (async () => {
-      // Termination must still happen if persisting the cancellation fails.
-      try { await writeState(task); }
-      finally { if (wasRunning) await terminateProcessTree(task, platform); }
+      // Signal promptly even when the state write is slow or fails.
+      const outcomes = await Promise.allSettled([
+        writeState(task),
+        wasRunning ? terminateProcessTree(task, platform) : undefined,
+      ]);
+      const failure = outcomes.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
     })();
     cancellations.set(task.id, pending);
     pending.finally(() => {
@@ -292,30 +341,39 @@ function createApp(options = {}) {
   app.get('/health', (_req, res) => res.status(stopping ? 503 : 200).json({
     status: stopping ? 'stopping' : 'ok',
     runningTasks: active.size,
-    queuedTasks: queue.filter((t) => t.status === 'queued').length,
+    queuedTasks: queue.length,
     maxConcurrentTasks,
   }));
 
   async function submitTask(req, res) {
     try {
       if (!req.file) return res.status(400).json({ error: 'configFile is required' });
-      const walrusPath = resolveWalrusPath({ env, platform, rootDir });
-      await validateWalrus(walrusPath, platform);
-      await fsp.mkdir(jobsDir, { recursive: true });
-      const id = randomUUID();
-      const jobDir = path.join(jobsDir, id);
-      const encoding = String(req.body.encoding || 'utf8').toLowerCase();
-      const configText = req.file.buffer.toString(encoding === 'win1251' ? 'binary' : 'utf8');
-      const finalConfig = selectTaskInConfig(configText, req.body.taskName);
-      await fsp.mkdir(jobDir);
-      await fsp.writeFile(path.join(jobDir, CONFIG_FILE), finalConfig.endsWith('\n') ? finalConfig : `${finalConfig}\r\n`, encoding === 'win1251' ? 'binary' : 'utf8');
-      const task = { id, dir: jobDir, status: 'queued', pid: null, createdAt: nowIso(), startedAt: null, finishedAt: null, exitCode: null, error: null, child: null };
-      tasks.set(id, task);
-      task.walrusPath = walrusPath;
-      await writeState(task);
-      queue.push(task);
+      if (queue.length + preparing >= maxQueuedTasks + (maxConcurrentTasks - active.size)) {
+        return res.status(429).json({ error: 'Task queue is full' });
+      }
+      // Reserve capacity before asynchronous work so concurrent uploads cannot overfill the queue.
+      preparing++;
+      let task;
+      try {
+        const walrusPath = resolveWalrusPath({ env, platform, rootDir });
+        await validateWalrus(walrusPath, platform);
+        await fsp.mkdir(jobsDir, { recursive: true });
+        const id = randomUUID();
+        const jobDir = path.join(jobsDir, id);
+        const encoding = String(req.body.encoding || 'utf8').toLowerCase();
+        const configText = req.file.buffer.toString(encoding === 'win1251' ? 'binary' : 'utf8');
+        const finalConfig = selectTaskInConfig(configText, req.body.taskName);
+        await fsp.mkdir(jobDir);
+        await fsp.writeFile(path.join(jobDir, CONFIG_FILE), finalConfig.endsWith('\n') ? finalConfig : `${finalConfig}\r\n`, encoding === 'win1251' ? 'binary' : 'utf8');
+        task = { id, dir: jobDir, status: 'queued', pid: null, createdAt: nowIso(), startedAt: null, finishedAt: null, exitCode: null, error: null, child: null, walrusPath };
+        await writeState(task);
+        tasks.set(id, task);
+        queue.push(task);
+      } finally {
+        preparing--;
+      }
       schedule();
-      return res.status(202).json({ id, status: task.status });
+      return res.status(202).json({ id: task.id, status: task.status });
     } catch (error) {
       const status = /missing or not executable/.test(error.message) ? 503 : 500;
       return res.status(status).json({ error: error.message });
@@ -335,7 +393,7 @@ function createApp(options = {}) {
       const task = tasks.get(id);
       const jobDir = path.join(jobsDir, id);
       if (!task && !(await exists(jobDir))) return res.status(404).json({ error: 'Task not found' });
-      const state = task || await readState(jobDir);
+      const state = task || await readStateIfValid(jobDir);
       const resultText = await readText(path.join(jobDir, RESULT_FILE));
       return res.json({
         id,
@@ -374,7 +432,7 @@ function createApp(options = {}) {
       const output = [];
       for (const id of await fsp.readdir(jobsDir)) {
         if (!TASK_ID_RE.test(id)) continue;
-        const state = await readState(path.join(jobsDir, id));
+        const state = await readStateIfValid(path.join(jobsDir, id));
         if (state) output.push({ id, ...state });
       }
       output.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));

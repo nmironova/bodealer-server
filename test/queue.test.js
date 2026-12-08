@@ -55,16 +55,21 @@ const timer = setInterval(() => {
     });
     servers.push(server);
     const base = `http://127.0.0.1:${server.address().port}`;
-    async function request(route, options = {}) {
+    async function request(route, options = {}, expectedStatus) {
       const response = await fetch(base + route, { ...options, signal: AbortSignal.timeout(4000) });
       const body = await response.json();
-      assert.ok(response.ok, JSON.stringify(body));
+      if (expectedStatus === undefined) assert.ok(response.ok, JSON.stringify(body));
+      else if (Array.isArray(expectedStatus)) {
+        assert.ok(expectedStatus.includes(response.status), JSON.stringify(body));
+        return { status: response.status, body };
+      }
+      else assert.equal(response.status, expectedStatus, JSON.stringify(body));
       return body;
     }
-    async function submit() {
+    async function submit(expectedStatus) {
       const body = new FormData();
       body.append('configFile', new Blob(['TASK NAME:test\n']), 'config.txt');
-      return request('/tasks', { method: 'POST', body });
+      return request('/tasks', { method: 'POST', body }, expectedStatus);
     }
     return { app, request, submit };
   }
@@ -133,6 +138,57 @@ test('duplicate running cancellation kills the process group and promotes queued
   assert.equal((await api.request('/health')).runningTasks, 1);
 });
 
+test('simultaneous admissions enforce the waiting limit without creating extra directories', async (t) => {
+  const { serve, env, jobsDir, release } = await setup(t, '1');
+  env.MAX_QUEUED_TASKS = '1';
+  const api = await serve();
+  const running = await api.submit();
+  const outcomes = await Promise.all(Array.from({ length: 5 }, () => api.submit([202, 429])));
+  const accepted = outcomes.filter(({ status }) => status === 202);
+  assert.equal(accepted.length, 1);
+  const [{ body: queued }] = accepted;
+  for (const { body } of outcomes.filter(({ status }) => status === 429)) {
+    assert.deepEqual(body, { error: 'Task queue is full' });
+  }
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual((await fs.readdir(jobsDir)).sort(), [running.id, queued.id].sort());
+  await api.request(`/tasks/${queued.id}`, { method: 'DELETE' });
+  const replacement = await api.submit(202);
+  assert.equal(replacement.status, 'queued');
+  await release(running.id);
+  await state(api, replacement.id, 'running');
+  await release(replacement.id);
+  await state(api, replacement.id, 'completed');
+});
+
+test('runtime timeout kills the process group, persists failure and releases exactly one slot', async (t) => {
+  const { serve, env, jobsDir, release } = await setup(t, '1');
+  env.MAX_TASK_RUNTIME_SECONDS = '1';
+  const api = await serve();
+  const a = await api.submit();
+  const b = await api.submit();
+  const running = await until(async () => {
+    const task = await api.request(`/tasks/${a.id}`);
+    return /child=\d+/.test(task.logTail || '') && task;
+  }, 'child PID');
+  const childPid = Number(running.logTail.match(/child=(\d+)/)[1]);
+  const failed = await state(api, a.id, 'failed');
+  assert.match(failed.error, /runtime limit of 1 s/);
+  assert.equal((await api.request(`/tasks/${a.id}`, { method: 'DELETE' })).status, 'failed');
+  await state(api, b.id, 'running');
+  assert.throws(() => process.kill(running.pid, 0), { code: 'ESRCH' });
+  await until(() => {
+    try { process.kill(childPid, 0); return false; } catch (error) { return error.code === 'ESRCH'; }
+  }, 'timed-out child termination');
+  await release(b.id);
+  await state(api, b.id, 'completed');
+  await until(async () => (await api.request('/health')).runningTasks === 0);
+  const persisted = JSON.parse(await fs.readFile(path.join(jobsDir, a.id, 'state.json'), 'utf8'));
+  assert.equal(persisted.status, 'failed');
+  assert.equal(persisted.error, failed.error);
+  assert.equal(persisted.finishedAt, failed.finishedAt);
+});
+
 test('restart preserves terminal states/results and fails running/queued without replaying PIDs', async (t) => {
   const { serve, jobsDir } = await setup(t);
   await fs.mkdir(jobsDir, { recursive: true });
@@ -170,15 +226,55 @@ test('graceful shutdown interrupts active and queued tasks and preserves partial
   assert.equal((await recovered.request('/health')).runningTasks, 0);
 });
 
-test('invalid limits and corrupt persisted state fail startup clearly', async (t) => {
-  for (const value of ['0', '-1', '2.5', 'invalid', '']) {
-    assert.throws(() => createApp({ env: { MAX_CONCURRENT_TASKS: value } }), /positive integer/);
+test('invalid limits fail startup clearly', () => {
+  for (const name of ['MAX_CONCURRENT_TASKS', 'MAX_QUEUED_TASKS', 'MAX_TASK_RUNTIME_SECONDS']) {
+    for (const value of ['0', '-1', '2.5', 'invalid', '']) {
+      assert.throws(() => createApp({ env: { [name]: value } }), new RegExp(name + ' must be a positive integer'));
+    }
   }
-  const { jobsDir, env } = await setup(t);
-  const dir = path.join(jobsDir, randomUUID());
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(path.join(dir, 'state.json'), '{');
-  await assert.rejects(createApp({ env }).locals.ready, /Cannot recover task state/);
+  assert.throws(() => createApp({ env: { MAX_TASK_RUNTIME_SECONDS: '2147484' } }), /2147483/);
+});
+
+test('startup logs and skips bad job states while retaining files and recovering valid jobs', async (t) => {
+  const { jobsDir, serve, release } = await setup(t);
+  const errors = t.mock.method(console, 'error', () => {});
+  const cases = [
+    { reason: /ENOENT/ },
+    { content: '{', reason: /JSON/ },
+    { content: '{}', reason: /invalid task status/ },
+    { directory: true, reason: /regular file/ },
+  ];
+  for (const entry of cases) {
+    entry.id = randomUUID();
+    entry.dir = path.join(jobsDir, entry.id);
+    await fs.mkdir(entry.dir, { recursive: true });
+    const statePath = path.join(entry.dir, 'state.json');
+    if (entry.directory) await fs.mkdir(statePath);
+    if (entry.content) await fs.writeFile(statePath, entry.content);
+    await fs.writeFile(path.join(entry.dir, 'rescalc.txt'), 'preserved');
+  }
+  const validId = randomUUID();
+  const validDir = path.join(jobsDir, validId);
+  await fs.mkdir(validDir);
+  await fs.writeFile(path.join(validDir, 'state.json'), JSON.stringify({ status: 'running' }));
+  const api = await serve();
+  assert.match((await state(api, validId, 'failed')).error, /restart/);
+  assert.deepEqual((await api.request('/tasks')).map((task) => task.id), [validId]);
+  for (const { id, dir, content, directory, reason } of cases) {
+    const message = errors.mock.calls.find(({ arguments: args }) => args[0]?.includes(id));
+    assert.ok(message, `missing recovery log for ${id}`);
+    assert.match(message.arguments[0], reason);
+    const recovered = await api.request(`/tasks/${id}`);
+    assert.equal(recovered.status, 'unknown');
+    assert.equal(recovered.resultText, 'preserved');
+    const files = await fs.readdir(dir);
+    assert.deepEqual(files.sort(), content || directory ? ['rescalc.txt', 'state.json'] : ['rescalc.txt']);
+    if (content) assert.equal(await fs.readFile(path.join(dir, 'state.json'), 'utf8'), content);
+    if (directory) assert.ok((await fs.stat(path.join(dir, 'state.json'))).isDirectory());
+  }
+  const task = await api.submit(202);
+  await release(task.id);
+  await state(api, task.id, 'completed');
 });
 
 for (const signal of ['SIGTERM', 'SIGINT']) {

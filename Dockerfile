@@ -16,7 +16,8 @@ COPY server.js auth.js ./
 COPY test/ ./test/
 RUN mkdir -p /app/jobs && chown -R node:node /app
 ENV NODE_ENV=production PORT=3001 JOBS_DIR=/app/jobs \
-    BODEALER_BIN_DIR=/app/exes/linux MAX_CONCURRENT_TASKS=2
+    BODEALER_BIN_DIR=/app/exes/linux MAX_CONCURRENT_TASKS=2 \
+    MAX_QUEUED_TASKS=20 MAX_TASK_RUNTIME_SECONDS=3600
 USER node
 EXPOSE 3001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

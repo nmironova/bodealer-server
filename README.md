@@ -160,10 +160,17 @@ does not add those frontend user checks or modify the sibling UI repository.
 
 `MAX_CONCURRENT_TASKS` is a positive integer, default **2**. One Node instance
 owns a FIFO queue; each running task consumes one slot until its process closes
-and state/log finalization finishes. Additional tasks return HTTP 202 with
-`queued` status. Cancelling queued work never launches it. Completion, failure,
-and running cancellation release a slot for the next task. Uploads are admitted
-when their configuration and initial state have been written successfully.
+and state/log finalization finishes. `MAX_QUEUED_TASKS` is a positive integer
+with a default of **20** waiting jobs. Additional tasks return HTTP 202 with
+`queued` status while there is room. A full queue returns HTTP 429 with
+`{"error":"Task queue is full"}` before a job directory is created.
+Cancelling a waiting job frees its queue position without launching it.
+Uploads are admitted when configuration and initial state are saved.
+
+`MAX_TASK_RUNTIME_SECONDS` defaults to **3600** and accepts whole seconds from
+1 to 2,147,483. The timer starts when Walrus is launched. A timeout marks the
+task failed with the configured limit in the error and uses the same process
+termination mechanism as cancellation. Queued time is excluded.
 
 `GET /health` returns `status`, `runningTasks`, `queuedTasks`, and
 `maxConcurrentTasks`, without starting a calculation. Counts include slots
@@ -181,9 +188,10 @@ Startup reads existing states before accepting requests. Completed, failed and
 cancelled tasks and their files remain available. Previously **running and queued
 work becomes failed**, with an interruption explanation and end timestamp.
 Nothing is automatically retried. Persisted PIDs are historical data and are
-never signalled on recovery. A corrupt/missing state in a UUID directory stops
-startup with the affected path rather than silently losing it; inspect and
-repair that directory before restarting.
+never signalled on recovery. Startup logs the job ID and reason when a state
+file is missing, unreadable, or malformed, then continues with the other jobs.
+Files in skipped directories are preserved. A direct task lookup can still
+return logs and results with status `unknown`.
 
 SIGTERM and SIGINT stop admissions and queue scheduling, mark unfinished tasks
 failed, terminate their process groups, and flush final state before exit.
@@ -310,7 +318,8 @@ npm run test:docker
 
 - `npm test`: authentication and controlled fake executable tests for HTTP behavior, FIFO capacity,
   completion/failure promotion, queued/running cancellation, live progress,
-  recovery, invalid startup state/configuration, and actual SIGTERM/SIGINT
+  recovery with corrupt job directories, queue overflow, runtime timeouts,
+  invalid limit configuration, and actual SIGTERM/SIGINT
   handling of a standalone Node server. These are **not real solver tests**.
 - `test:concurrency`: two real native solver pairs using the known working
   configuration, independent config/result inodes, process samples, overlap,
