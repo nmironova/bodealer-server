@@ -308,6 +308,137 @@ docker compose up -d
 results. Inspect task files with `docker compose exec api ls -l /app/jobs`.
 For a host bind mount instead of the named volume, ensure UID 1000 can write it.
 
+## GitHub Actions and the Hetzner VPS
+
+The [CI and production deployment workflow](.github/workflows/ci-deploy.yml)
+runs `npm test` and the real Linux Docker lifecycle suite for pull requests
+to `main`. Pushes to `main` and manual runs from `main` run those same tests
+before requesting approval in the `production` GitHub Environment. Docker CI
+uses isolated test containers and volumes.
+
+### One-time setup
+
+1. On the VPS, identify the existing project and check the CPU architecture.
+   Use the project label from the **existing** API container, including if
+   it was originally started with a custom project name.
+
+   ```sh
+   uname -m
+   sudo docker compose version
+   sudo docker ps -a --filter label=com.docker.compose.service=api \
+     --format '{{.ID}} {{.Names}} {{.Label "com.docker.compose.project"}}'
+   ```
+
+   The checked-in solvers are ARM64. For an `aarch64` VPS, use them as-is
+   and leave the GitHub repository variable `SOLVER_ARCH` unset. For an
+   `x86_64` VPS, first build and commit **both** Debian bookworm Linux AMD64
+   binaries using the build instructions above and set the **repository**
+   Actions variable `SOLVER_ARCH` to `amd64` to select an x64 test runner.
+   The Docker build checks the binaries before the running API is replaced.
+
+2. Provision a dedicated SSH user. The script needs Bash, Python 3, `flock`,
+   and Docker Compose v2 with `up --wait` on the VPS. Example for a new user
+   on the existing Ubuntu installation
+
+   ```sh
+   sudo adduser --disabled-password --gecos '' bodealer-deploy
+   sudo usermod -aG docker bodealer-deploy
+   sudo install -d -m 0700 -o bodealer-deploy -g bodealer-deploy \
+     /home/bodealer-deploy/.ssh /opt/bodealer/bodealer-server/.deploy
+   sudo -u bodealer-deploy test -r /opt/bodealer/bodealer-server/.env
+   ```
+
+   If the last command fails, grant the user traverse access on the parent
+   directories as needed and read access to the existing `.env`, for example
+   with `sudo setfacl -m u:bodealer-deploy:r-- /opt/bodealer/bodealer-server/.env`.
+   The user needs write access to `.deploy` and access to the existing Docker
+   daemon. Docker group membership grants root-equivalent access.
+
+3. Generate a dedicated deployment key on your workstation.
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -C bodealer-github-production -f ./bodealer-production
+   ```
+
+   On the VPS, add the contents of `bodealer-production.pub` as a single line
+   in `/home/bodealer-deploy/.ssh/authorized_keys`, prefixed with `restrict `.
+   Set the file owner to `bodealer-deploy` and mode to `0600`. Obtain the
+   server's public host key through a trusted VPS console, for example with
+   `sudo cat /etc/ssh/ssh_host_ed25519_key.pub`. Construct the known-hosts
+   line using the exact SSH hostname or IP, then the key type and key data.
+   Use `[host]:port` in the first field for a non-default SSH port. Ensure
+   the GitHub-hosted runner can reach the VPS SSH port.
+
+4. **Before pushing the workflow to `main`**, open **Settings → Environments**
+   in the GitHub repository and create `production`. Under deployment
+   protection rules enable **Required reviewers**, add the approver(s), and
+   restrict deployment branches to the branch `main`. Enable **Prevent
+   self-review** if a separate approver is available. Disable administrator
+   bypass if your repository offers that setting. The environment name alone
+   does not require approval. If your plan or repository visibility does
+   not offer required reviewers, leave the deployment credentials unset
+   until you have a GitHub configuration that supports the approval rule.
+   [GitHub environment setup and plan requirements](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+
+5. Add these **Environment secrets** and **Environment variables** to
+   `production`.
+
+   | Type | Name | Value |
+   | --- | --- | --- |
+   | Secret | `VPS_SSH_HOST` | VPS hostname or IP, without a port |
+   | Secret | `VPS_SSH_USER` | `bodealer-deploy`, or your prepared SSH user |
+   | Secret | `VPS_SSH_PRIVATE_KEY` | Full contents of `bodealer-production` |
+   | Secret | `VPS_SSH_KNOWN_HOSTS` | Verified known-hosts line from step 3 |
+   | Variable | `VPS_COMPOSE_PROJECT` | Existing project's Compose label from step 1 |
+   | Variable | `VPS_SSH_PORT` | SSH port, defaults to `22` |
+
+   Keep the application token and production settings in the existing VPS
+   `.env`. No Git checkout or GitHub credential is required on the VPS.
+
+6. Merge the workflow into `main`. The push starts CI and, after it passes,
+   the production job waits for approval. For a manual run, open **Actions →
+   CI and production deployment → Run workflow**, select the `main` branch,
+   and run it. A reviewer approves under **Review deployments** when ready.
+
+### What happens during a deployment
+
+The workflow streams the tested commit's Docker build files to a new directory
+under `/opt/bodealer/bodealer-server/.deploy/releases` using SSH with host-key
+verification. It uses the existing production `.env` and explicit Compose
+project name. The VPS script checks the existing API container and compares
+its jobs volume to the planned mount before building. It builds only `api`
+while the old container serves traffic, then recreates only `api` and waits
+up to 120 seconds for its Docker health check, which probes `GET /health`.
+GitHub job concurrency and a VPS lock prevent overlapping deployments through
+this workflow. The workflow leaves the original project files and Docker
+volumes in place.
+
+Expect a brief API interruption during recreation. An orderly stop terminates
+running solver process groups and marks running and queued jobs failed.
+After an abrupt stop, startup marks any remaining running or queued snapshots
+failed. Players must resubmit unfinished jobs. Completed results, partial
+results, and other job files stay on the existing volume. Check `/health`
+and choose an idle window before approval if you need to avoid interrupting
+work. New submissions can arrive after that check.
+
+A failed build leaves the existing container serving. A failed post-recreation
+health check fails the workflow and requires operator intervention. Releases
+are retained on the VPS. To restore a previous known-good release, take the
+same lock and run Compose with its file, the existing project name, and the
+existing env file. For the pre-Actions release, use the original Compose file
+in the project root if it still contains the known-good source and config.
+
+```sh
+root=/opt/bodealer/bodealer-server
+project=YOUR_EXISTING_COMPOSE_PROJECT
+release=/path/to/known-good-release
+flock -n "$root/.deploy/lock" sh -ec '
+  docker compose -p "$1" --env-file "$2/.env" -f "$3/docker-compose.yml" build api
+  docker compose -p "$1" --env-file "$2/.env" -f "$3/docker-compose.yml" \
+    up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 api
+' sh "$project" "$root" "$release"
+```
+
 ## Tests and current validation
 
 ```sh
