@@ -319,14 +319,15 @@ uses isolated test containers and volumes.
 ### One-time setup
 
 1. On the VPS, identify the existing project and check the CPU architecture.
-   Use the project label from the **existing** API container, including if
-   it was originally started with a custom project name.
+   Verify the existing API belongs to `bodealer-server` and uses the named
+   volume `bodealer-server_jobs` at `/app/jobs`.
 
    ```sh
    uname -m
    sudo docker compose version
    sudo docker ps -a --filter label=com.docker.compose.service=api \
      --format '{{.ID}} {{.Names}} {{.Label "com.docker.compose.project"}}'
+   sudo docker inspect --format '{{range .Mounts}}{{println .Name .Destination}}{{end}}' API_CONTAINER_ID
    ```
 
    The checked-in solvers are ARM64. For an `aarch64` VPS, use them as-is
@@ -389,7 +390,7 @@ uses isolated test containers and volumes.
    | Secret | `VPS_SSH_USER` | `bodealer-deploy`, or your prepared SSH user |
    | Secret | `VPS_SSH_PRIVATE_KEY` | Full contents of `bodealer-production` |
    | Secret | `VPS_SSH_KNOWN_HOSTS` | Verified known-hosts line from step 3 |
-   | Variable | `VPS_COMPOSE_PROJECT` | Existing project's Compose label from step 1 |
+   | Variable | `VPS_COMPOSE_PROJECT` | `bodealer-server` |
    | Variable | `VPS_SSH_PORT` | SSH port, defaults to `22` |
 
    Keep the application token and production settings in the existing VPS
@@ -421,22 +422,38 @@ results, and other job files stay on the existing volume. Check `/health`
 and choose an idle window before approval if you need to avoid interrupting
 work. New submissions can arrive after that check.
 
-A failed build leaves the existing container serving. A failed post-recreation
-health check fails the workflow and requires operator intervention. Releases
-are retained on the VPS. To restore a previous known-good release, take the
-same lock and run Compose with its file, the existing project name, and the
-existing env file. For the pre-Actions release, use the original Compose file
-in the project root if it still contains the known-good source and config.
+A failed build leaves the existing container serving. Each release has its
+own local image tag. After the API passes its health check, the script records
+the release in `.deploy/last-good`. If recreation or the health check fails,
+the script recreates `api` from the last known-good release and its existing
+image, then checks health again. The workflow reports whether rollback
+succeeded and fails either way so the bad deployment remains visible.
+
+On the first run without metadata, the script saves the existing healthy
+container's image and a copy of the original `docker-compose.yml`. It requires
+the existing container's Compose label to point to that single file in the
+project root, and the file resolved with the production `.env` to match the
+container's configuration hash. If verification fails, deployment stops
+before replacing the existing API. This can happen if the API was started with
+an override or from a staged release, if its config or env changed, or if
+Compose versions disagree on the hash. Bring up a known-good version from
+the original project file before retrying. The initial snapshot assumes the
+repository's self-contained Compose layout. It does not snapshot external
+config files, the production `.env`, or job data.
+
+Keep the recorded release files and image tag available. Removing the image
+with an image prune can make rollback unavailable. To retry a failed rollback
+manually, take the same lock and use the pinned image and Compose files from
+the recorded release.
 
 ```sh
 root=/opt/bodealer/bodealer-server
-project=YOUR_EXISTING_COMPOSE_PROJECT
-release=/path/to/known-good-release
 flock -n "$root/.deploy/lock" sh -ec '
-  docker compose -p "$1" --env-file "$2/.env" -f "$3/docker-compose.yml" build api
-  docker compose -p "$1" --env-file "$2/.env" -f "$3/docker-compose.yml" \
-    up -d --no-deps --no-build --force-recreate --wait --wait-timeout 120 api
-' sh "$project" "$root" "$release"
+  release="$1/.deploy/releases/$(cat "$1/.deploy/last-good")"
+  docker compose -p bodealer-server --env-file "$1/.env" \
+    -f "$release/docker-compose.yml" -f "$release/compose.image.yml" \
+    up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 120 api
+' sh "$root"
 ```
 
 ## Tests and current validation
