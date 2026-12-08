@@ -16,6 +16,8 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
 test('Linux Docker: real concurrency, queue, progress, cancellation, volume and restart recovery', {
   skip: process.env.BODEALER_DOCKER_TEST !== '1', timeout: 1200000,
 }, async () => {
+  const solverTimeoutMs = Number(process.env.CONCURRENCY_TIMEOUT_MS || 360000);
+  assert.ok(Number.isSafeInteger(solverTimeoutMs) && solverTimeoutMs > 0, 'Invalid CONCURRENCY_TIMEOUT_MS');
   const token = randomBytes(32).toString('hex');
   const suffix = randomUUID();
   const name = `bodealer-test-${suffix}`;
@@ -86,7 +88,8 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
     // Deliberately fail here if real Linux binaries or dependencies are absent.
     await docker('build', '-t', image, '.');
     // Reuse the existing real pair/isolation/nondeterminism test inside Linux.
-    console.log(await docker('run', '--rm', image, 'npm', 'run', 'test:concurrency'));
+    console.log(await docker('run', '--rm', '-e', `CONCURRENCY_TIMEOUT_MS=${solverTimeoutMs}`,
+      image, 'npm', 'run', 'test:concurrency'));
     report.checks.push('existing real concurrency test passed inside Linux');
     await docker('volume', 'create', volume);
     createdVolume = true;
@@ -122,14 +125,14 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
     const startedThird = await wait(async () => {
       const third = await get(c.id);
       return third.startedAt && third;
-    }, 'third task promotion after completion');
+    }, 'third task promotion after completion', solverTimeoutMs);
     const initial = await Promise.all([get(a.id), get(b.id)]);
     assert.ok(initial.some((s) => s.status === 'completed' && Date.parse(s.finishedAt) <= Date.parse(startedThird.startedAt)));
     const completed = await Promise.all([a, b, c].map((task) => wait(async () => {
       const state = await get(task.id);
       assert.ok(!['failed', 'cancelled'].includes(state.status), JSON.stringify(state));
       return state.status === 'completed' && state;
-    }, `${task.id} completion`)));
+    }, `${task.id} completion`, solverTimeoutMs)));
     await wait(async () => (await api('/health')).runningTasks === 0, 'persisted completion');
     const files = await Promise.all(completed.map((task) => fileInfo(task.id)));
     assert.equal(new Set(files.map((f) => f['rescalc.txt'].inode)).size, 3);
@@ -209,6 +212,8 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
     report.checks.push('hard-stop recovery failed interrupted running/queued tasks without replay');
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {
+    // execFile includes stderr in its error message, but the nested TAP report is on stdout.
+    if (error.stdout?.trim()) console.error(error.stdout.trim());
     if (createdContainer) console.error(await docker('logs', name).catch(String));
     throw error;
   } finally {

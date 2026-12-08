@@ -101,7 +101,8 @@ test('real Walrus/Oscar calculations run concurrently with independent files', {
       await sleep(200);
     }
     for (const task of report.tasks) {
-      check(task.status === 'completed', `${task.id}: ${task.status}, ${task.error || 'timeout'}`);
+      const reason = task.error || `did not complete within ${timeoutMs} ms`;
+      check(task.status === 'completed', `${task.id}: ${task.status}, ${reason}`);
       check(task.exitCode === 0, `${task.id}: unexpected exit ${task.exitCode}`);
     }
     // Observe final persisted state/logs after the supervisor's async close handler.
