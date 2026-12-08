@@ -10,6 +10,8 @@ services:
       BODEALER_BIN_DIR: ${BODEALER_BIN_DIR:-/app/exes/linux}
       WALRUS_PATH: ${WALRUS_PATH:-}
       MAX_CONCURRENT_TASKS: ${MAX_CONCURRENT_TASKS:-2}
+      MAX_QUEUED_TASKS: ${MAX_QUEUED_TASKS:-20}
+      MAX_TASK_RUNTIME_SECONDS: ${MAX_TASK_RUNTIME_SECONDS:-3600}
     volumes:
       - jobs:/app/jobs
     restart: unless-stopped
