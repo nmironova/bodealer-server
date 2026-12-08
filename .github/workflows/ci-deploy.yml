@@ -13,12 +13,14 @@ permissions:
 jobs:
   test:
     name: Server and Linux Docker tests
-    runs-on: ${{ vars.SOLVER_ARCH == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Verify production Linux amd64 solver binaries
+        run: sh scripts/check-linux-architecture.sh exes/linux amd64
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
@@ -74,7 +76,7 @@ jobs:
             "$deploy_script" "$VPS_COMPOSE_PROJECT" "$GITHUB_SHA"
           git archive --format=tar "$GITHUB_SHA" -- \
             .dockerignore Dockerfile docker-compose.yml package.json package-lock.json \
-            auth.js server.js exes/linux scripts/check-linux-runtime.sh test |
+            auth.js server.js exes/linux scripts/check-linux-architecture.sh scripts/check-linux-runtime.sh test |
             ssh -T -i "$ssh_dir/key" -p "$VPS_SSH_PORT" -l "$VPS_SSH_USER" \
               -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
