@@ -488,7 +488,9 @@ npm run test:docker
   completion, independent files, partial results, queued cancellation, real
   Walrus/Oscar process disappearance on cancellation, normal shutdown, container
   recreation with preserved files, and recovery after SIGKILL. HTTP polling,
-  subprocesses and the whole test have bounded timeouts. It removes only its
+  subprocesses and the whole test have bounded timeouts. In Docker,
+  `CONCURRENCY_TIMEOUT_MS` defaults to 360,000 ms for the pair test and the
+  waits for real solver completion and queue promotion. It removes only its
   own container, image and volume, even on failure; it never uses the Compose
   service's volume. Linux binaries and a reachable engine are required.
 
