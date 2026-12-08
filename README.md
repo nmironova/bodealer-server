@@ -203,22 +203,23 @@ against the same jobs directory.
 
 ## Docker on a single Linux host
 
-Prerequisites: Docker Engine/Desktop (or a running Colima VM), Compose v2,
-and **Linux ELF builds of both `walrus` and `oscar` for the image architecture**.
-The macOS and Windows binaries cannot run in this image. Build the Linux pair
-from the sibling C++ checkout before building the application image:
+The production image uses the committed Linux AMD64 pair in `exes/linux`.
+Docker Engine/Desktop or Colima and Compose v2 are required. To rebuild
+the production solvers from the sibling C++ checkout, use:
 
 ```sh
-sh scripts/build-linux-solvers.sh ../BoDealer
-docker compose build
+sh scripts/build-linux-solvers.sh ../BoDealer linux/amd64
+DOCKER_DEFAULT_PLATFORM=linux/amd64 docker compose build api
 ```
 
 The helper copies only build sources into a temporary Docker context, compiles
-in Debian bookworm and writes both executables into `exes/linux`. It leaves the
+in a Debian bookworm AMD64 image and validates both executables before writing
+them into `exes/linux`. It leaves the
 C++ checkout unchanged and does not rely on Colima sharing the host project path.
-It retains the `bodealer-native-build:local` image for inspection/build caching;
-its temporary copy container and host context are removed automatically.
-Docker's selected platform determines the resulting CPU architecture.
+It retains the platform-specific image `bodealer-native-build:amd64` for
+inspection and build caching. Its temporary copy container and host context
+are removed automatically. On an ARM host, the AMD64 build requires Docker
+AMD64 emulation.
 
 Build the unchanged native source on Debian 12/bookworm for the deployment CPU.
 The sibling BoDealer checkout uses CMake, C++17, Threads, curses, and a static DDS
@@ -236,16 +237,26 @@ cp /tmp/bodealer-build/bin/oscar /src/bodealer-server/exes/linux/oscar
 `/src/BoDealer` and `/src/bodealer-server` above are paths mounted into that
 build environment; the server repository does not contain the native source.
 Do not copy macOS builds or compile on a newer glibc distribution and assume
-compatibility. On Apple Silicon the default Docker architecture is usually
-ARM64; an AMD64 VPS requires matching AMD64 native builds and an AMD64 image
-(for example with `DOCKER_DEFAULT_PLATFORM=linux/amd64` and matching emulation).
+compatibility.
+
+For native Linux ARM64 development, build a separate pair and explicitly
+select it for the local Docker image:
+
+```sh
+sh scripts/build-linux-solvers.sh ../BoDealer linux/arm64
+DOCKER_DEFAULT_PLATFORM=linux/arm64 docker compose build --build-arg LINUX_SOLVER_DIR=build/linux-arm64 api
+DOCKER_DEFAULT_PLATFORM=linux/arm64 docker compose up -d --no-build api
+```
+
+The ARM64 output directory is gitignored. The production SSH archive includes
+only the AMD64 solver directory. Direct macOS development uses `exes/darwin`.
 
 Native runtime inspection: the sibling `CMakeLists.txt` links DDS statically
 and Walrus to curses; the Docker image installs `libncurses6`, `libncursesw6`, `libtinfo6`,
 `libstdc++6` and `libgcc-s1` (glibc comes from Debian). The build checks each
 solver's ELF format, architecture/loader and `ldd` dependencies, and fails if
-anything is missing. This dependency check passed for the Linux ARM64 pair built locally using
-`scripts/build-linux-solvers.sh`.
+anything is missing. CI also validates the ELF architecture of both committed
+binaries before starting the Linux Docker suite on an x64 runner.
 
 In the inspected POSIX implementation, `waOwl.cpp` resolves Oscar from Walrus's
 executable directory and forwards `-logresult`; `waConfig.cpp` accepts the
@@ -330,12 +341,10 @@ uses isolated test containers and volumes.
    sudo docker inspect --format '{{range .Mounts}}{{println .Name .Destination}}{{end}}' API_CONTAINER_ID
    ```
 
-   The checked-in solvers are ARM64. For an `aarch64` VPS, use them as-is
-   and leave the GitHub repository variable `SOLVER_ARCH` unset. For an
-   `x86_64` VPS, first build and commit **both** Debian bookworm Linux AMD64
-   binaries using the build instructions above and set the **repository**
-   Actions variable `SOLVER_ARCH` to `amd64` to select an x64 test runner.
-   The Docker build checks the binaries before the running API is replaced.
+   Production requires `x86_64`. CI always uses an x64 runner and checks
+   both committed AMD64 solvers. The former `SOLVER_ARCH` repository variable
+   is no longer used. The VPS Docker build rechecks the binaries before
+   replacing the running API.
 
 2. Provision a dedicated SSH user. The script needs Bash, Python 3, `flock`,
    and Docker Compose v2 with `up --wait` on the VPS. Example for a new user

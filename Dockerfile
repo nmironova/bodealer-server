@@ -9,8 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-COPY exes/linux/ /app/exes/linux/
-COPY scripts/check-linux-runtime.sh /app/scripts/check-linux-runtime.sh
+ARG LINUX_SOLVER_DIR=exes/linux
+COPY ${LINUX_SOLVER_DIR}/ /app/exes/linux/
+COPY scripts/check-linux-architecture.sh scripts/check-linux-runtime.sh /app/scripts/
 RUN sh /app/scripts/check-linux-runtime.sh /app/exes/linux
 COPY server.js auth.js ./
 COPY test/ ./test/

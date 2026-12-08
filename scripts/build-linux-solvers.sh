@@ -2,7 +2,13 @@
 # Build Linux binaries without writing to the native source checkout.
 set -eu
 source_dir=${1:-../BoDealer}
+platform=${2:-linux/amd64}
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+case "$platform" in
+  linux/amd64) output_dir="$repo_dir/exes/linux";;
+  linux/arm64) output_dir="$repo_dir/build/linux-arm64";;
+  *) echo "Expected linux/amd64 or linux/arm64, got $platform" >&2; exit 1;;
+esac
 source_dir=$(CDPATH= cd -- "$source_dir" && pwd)
 if [ ! -f "$source_dir/CMakeLists.txt" ]; then
   echo "Expected a BoDealer CMake checkout: $source_dir" >&2
@@ -34,13 +40,14 @@ COPY --from=build /build/bin/walrus /walrus
 COPY --from=build /build/bin/oscar /oscar
 CMD ["/walrus"]
 BUILD
-docker build -t bodealer-native-build:local "$context"
-docker create --name "$container" bodealer-native-build:local >/dev/null
+image="bodealer-native-build:${platform#linux/}"
+docker build --platform "$platform" -t "$image" "$context"
+docker create --platform "$platform" --name "$container" "$image" >/dev/null
 created=true
 docker cp "$container:/walrus" "$context/walrus"
 docker cp "$container:/oscar" "$context/oscar"
-mkdir -p "$repo_dir/exes/linux"
 chmod 755 "$context/walrus" "$context/oscar"
-cp "$context/walrus" "$repo_dir/exes/linux/walrus"
-cp "$context/oscar" "$repo_dir/exes/linux/oscar"
-echo "Linux solvers written to $repo_dir/exes/linux (architecture follows Docker's selected platform)."
+sh "$repo_dir/scripts/check-linux-architecture.sh" "$context" "${platform#linux/}"
+mkdir -p "$output_dir"
+cp "$context/walrus" "$context/oscar" "$output_dir/"
+echo "$platform solvers written to $output_dir."
