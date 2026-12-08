@@ -308,6 +308,154 @@ docker compose up -d
 results. Inspect task files with `docker compose exec api ls -l /app/jobs`.
 For a host bind mount instead of the named volume, ensure UID 1000 can write it.
 
+## GitHub Actions and the Hetzner VPS
+
+The [CI and production deployment workflow](.github/workflows/ci-deploy.yml)
+runs `npm test` and the real Linux Docker lifecycle suite for pull requests
+to `main`. Pushes to `main` and manual runs from `main` run those same tests
+before requesting approval in the `production` GitHub Environment. Docker CI
+uses isolated test containers and volumes.
+
+### One-time setup
+
+1. On the VPS, identify the existing project and check the CPU architecture.
+   Verify the existing API belongs to `bodealer-server` and uses the named
+   volume `bodealer-server_jobs` at `/app/jobs`.
+
+   ```sh
+   uname -m
+   sudo docker compose version
+   sudo docker ps -a --filter label=com.docker.compose.service=api \
+     --format '{{.ID}} {{.Names}} {{.Label "com.docker.compose.project"}}'
+   sudo docker inspect --format '{{range .Mounts}}{{println .Name .Destination}}{{end}}' API_CONTAINER_ID
+   ```
+
+   The checked-in solvers are ARM64. For an `aarch64` VPS, use them as-is
+   and leave the GitHub repository variable `SOLVER_ARCH` unset. For an
+   `x86_64` VPS, first build and commit **both** Debian bookworm Linux AMD64
+   binaries using the build instructions above and set the **repository**
+   Actions variable `SOLVER_ARCH` to `amd64` to select an x64 test runner.
+   The Docker build checks the binaries before the running API is replaced.
+
+2. Provision a dedicated SSH user. The script needs Bash, Python 3, `flock`,
+   and Docker Compose v2 with `up --wait` on the VPS. Example for a new user
+   on the existing Ubuntu installation
+
+   ```sh
+   sudo adduser --disabled-password --gecos '' bodealer-deploy
+   sudo usermod -aG docker bodealer-deploy
+   sudo install -d -m 0700 -o bodealer-deploy -g bodealer-deploy \
+     /home/bodealer-deploy/.ssh /opt/bodealer/bodealer-server/.deploy
+   sudo -u bodealer-deploy test -r /opt/bodealer/bodealer-server/.env
+   ```
+
+   If the last command fails, grant the user traverse access on the parent
+   directories as needed and read access to the existing `.env`, for example
+   with `sudo setfacl -m u:bodealer-deploy:r-- /opt/bodealer/bodealer-server/.env`.
+   The user needs write access to `.deploy` and access to the existing Docker
+   daemon. Docker group membership grants root-equivalent access.
+
+3. Generate a dedicated deployment key on your workstation.
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -C bodealer-github-production -f ./bodealer-production
+   ```
+
+   On the VPS, add the contents of `bodealer-production.pub` as a single line
+   in `/home/bodealer-deploy/.ssh/authorized_keys`, prefixed with `restrict `.
+   Set the file owner to `bodealer-deploy` and mode to `0600`. Obtain the
+   server's public host key through a trusted VPS console, for example with
+   `sudo cat /etc/ssh/ssh_host_ed25519_key.pub`. Construct the known-hosts
+   line using the exact SSH hostname or IP, then the key type and key data.
+   Use `[host]:port` in the first field for a non-default SSH port. Ensure
+   the GitHub-hosted runner can reach the VPS SSH port.
+
+4. **Before pushing the workflow to `main`**, open **Settings → Environments**
+   in the GitHub repository and create `production`. Under deployment
+   protection rules enable **Required reviewers**, add the approver(s), and
+   restrict deployment branches to the branch `main`. Enable **Prevent
+   self-review** if a separate approver is available. Disable administrator
+   bypass if your repository offers that setting. The environment name alone
+   does not require approval. If your plan or repository visibility does
+   not offer required reviewers, leave the deployment credentials unset
+   until you have a GitHub configuration that supports the approval rule.
+   [GitHub environment setup and plan requirements](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+
+5. Add these **Environment secrets** and **Environment variables** to
+   `production`.
+
+   | Type | Name | Value |
+   | --- | --- | --- |
+   | Secret | `VPS_SSH_HOST` | VPS hostname or IP, without a port |
+   | Secret | `VPS_SSH_USER` | `bodealer-deploy`, or your prepared SSH user |
+   | Secret | `VPS_SSH_PRIVATE_KEY` | Full contents of `bodealer-production` |
+   | Secret | `VPS_SSH_KNOWN_HOSTS` | Verified known-hosts line from step 3 |
+   | Variable | `VPS_COMPOSE_PROJECT` | `bodealer-server` |
+   | Variable | `VPS_SSH_PORT` | SSH port, defaults to `22` |
+
+   Keep the application token and production settings in the existing VPS
+   `.env`. No Git checkout or GitHub credential is required on the VPS.
+
+6. Merge the workflow into `main`. The push starts CI and, after it passes,
+   the production job waits for approval. For a manual run, open **Actions →
+   CI and production deployment → Run workflow**, select the `main` branch,
+   and run it. A reviewer approves under **Review deployments** when ready.
+
+### What happens during a deployment
+
+The workflow streams the tested commit's Docker build files to a new directory
+under `/opt/bodealer/bodealer-server/.deploy/releases` using SSH with host-key
+verification. It uses the existing production `.env` and explicit Compose
+project name. The VPS script checks the existing API container and compares
+its jobs volume to the planned mount before building. It builds only `api`
+while the old container serves traffic, then recreates only `api` and waits
+up to 120 seconds for its Docker health check, which probes `GET /health`.
+GitHub job concurrency and a VPS lock prevent overlapping deployments through
+this workflow. The workflow leaves the original project files and Docker
+volumes in place.
+
+Expect a brief API interruption during recreation. An orderly stop terminates
+running solver process groups and marks running and queued jobs failed.
+After an abrupt stop, startup marks any remaining running or queued snapshots
+failed. Players must resubmit unfinished jobs. Completed results, partial
+results, and other job files stay on the existing volume. Check `/health`
+and choose an idle window before approval if you need to avoid interrupting
+work. New submissions can arrive after that check.
+
+A failed build leaves the existing container serving. Each release has its
+own local image tag. After the API passes its health check, the script records
+the release in `.deploy/last-good`. If recreation or the health check fails,
+the script recreates `api` from the last known-good release and its existing
+image, then checks health again. The workflow reports whether rollback
+succeeded and fails either way so the bad deployment remains visible.
+
+On the first run without metadata, the script saves the existing healthy
+container's image and a copy of the original `docker-compose.yml`. It requires
+the existing container's Compose label to point to that single file in the
+project root, and the file resolved with the production `.env` to match the
+container's configuration hash. If verification fails, deployment stops
+before replacing the existing API. This can happen if the API was started with
+an override or from a staged release, if its config or env changed, or if
+Compose versions disagree on the hash. Bring up a known-good version from
+the original project file before retrying. The initial snapshot assumes the
+repository's self-contained Compose layout. It does not snapshot external
+config files, the production `.env`, or job data.
+
+Keep the recorded release files and image tag available. Removing the image
+with an image prune can make rollback unavailable. To retry a failed rollback
+manually, take the same lock and use the pinned image and Compose files from
+the recorded release.
+
+```sh
+root=/opt/bodealer/bodealer-server
+flock -n "$root/.deploy/lock" sh -ec '
+  release="$1/.deploy/releases/$(cat "$1/.deploy/last-good")"
+  docker compose -p bodealer-server --env-file "$1/.env" \
+    -f "$release/docker-compose.yml" -f "$release/compose.image.yml" \
+    up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 120 api
+' sh "$root"
+```
+
 ## Tests and current validation
 
 ```sh
