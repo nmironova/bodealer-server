@@ -19,6 +19,7 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
   const solverTimeoutMs = Number(process.env.CONCURRENCY_TIMEOUT_MS || 360000);
   assert.ok(Number.isSafeInteger(solverTimeoutMs) && solverTimeoutMs > 0, 'Invalid CONCURRENCY_TIMEOUT_MS');
   const token = randomBytes(32).toString('hex');
+  const adminToken = randomBytes(32).toString('hex');
   const suffix = randomUUID();
   const name = `bodealer-test-${suffix}`;
   const volume = `${name}-jobs`;
@@ -26,7 +27,7 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
   const config = await fs.readFile(path.join(__dirname, 'fixtures/concurrent-start.txt'));
   const report = { tasks: [], checks: [] };
   const docker = async (...args) => (await exec('docker', args, {
-    env: { ...process.env, BACKEND_API_TOKEN: token },
+    env: { ...process.env, BACKEND_API_TOKEN: token, ADMIN_BACKEND_API_TOKEN: adminToken },
     cwd: path.join(__dirname, '..'), timeout: 600000, maxBuffer: 8 * 1024 * 1024,
   })).stdout.trim();
   let base;
@@ -34,7 +35,7 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
   let createdContainer = false;
   async function api(route, options = {}) {
     const headers = new Headers(options.headers);
-    if (route !== '/health') headers.set('Authorization', `Bearer ${token}`);
+    if (route !== '/health') headers.set('Authorization', `Bearer ${route.startsWith('/admin/') ? adminToken : token}`);
     const response = await fetch(base + route, { ...options, headers, signal: AbortSignal.timeout(10000) });
     const body = await response.json();
     assert.ok(response.ok, `${route}: ${JSON.stringify(body)}`);
@@ -84,7 +85,7 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
       console.log(JSON.stringify(out));`, id));
   }
   try {
-    await docker('info');
+    const cgroupVersion = await docker('info', '--format', '{{.CgroupVersion}}');
     // Deliberately fail here if real Linux binaries or dependencies are absent.
     await docker('build', '-t', image, '.');
     // Reuse the existing real pair/isolation/nondeterminism test inside Linux.
@@ -94,7 +95,7 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
     await docker('volume', 'create', volume);
     createdVolume = true;
     await docker('run', '-d', '--name', name, '-p', '127.0.0.1::3001',
-      '-e', 'BACKEND_API_TOKEN', '-e', 'MAX_CONCURRENT_TASKS=2', '-v', `${volume}:/app/jobs`, image);
+      '-e', 'BACKEND_API_TOKEN', '-e', 'ADMIN_BACKEND_API_TOKEN', '-e', 'MAX_CONCURRENT_TASKS=2', '-v', `${volume}:/app/jobs`, image);
     createdContainer = true;
     await healthy();
     const denied = await fetch(base + '/tasks', { method: 'POST', signal: AbortSignal.timeout(10000) });
@@ -122,6 +123,18 @@ test('Linux Docker: real concurrency, queue, progress, cancellation, volume and 
       return pairs.every((p) => p.length) && pairs;
     }, 'two real Oscar children');
     report.oscarPids = children.map((pair) => pair.map((p) => p.pid));
+    const overview = await wait(async () => {
+      const snapshot = await api('/admin/overview');
+      const { cpu, memory, disk } = snapshot.resources;
+      if (cgroupVersion === '2' &&
+        (cpu.scope !== 'cgroup-v2' || !(cpu.usageCores > 0) || !(memory.usageBytes > 0))) return false;
+      return disk.totalBytes > 0 && snapshot;
+    }, 'admin resource sample', 15000);
+    assert.equal(overview.scheduler.maxConcurrentTasks, 2);
+    assert.equal(overview.jobCounts.total, 4);
+    assert.ok(overview.recentJobs.some((job) => job.id === a.id));
+    assert.equal((await api(`/admin/jobs/${a.id}`)).artifacts.configuration.exists, true);
+    report.checks.push('authenticated admin overview and job preview in Docker');
     const startedThird = await wait(async () => {
       const third = await get(c.id);
       return third.startedAt && third;

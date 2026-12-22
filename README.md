@@ -156,6 +156,139 @@ Authorization header to this backend. All BFF routes **and server actions** must
 check the beta user's session before making backend calls. This backend change
 does not add those frontend user checks or modify the sibling UI repository.
 
+## Read-only admin API
+
+Set `ADMIN_BACKEND_API_TOKEN` to a separate, random bearer token to enable
+admin access. Missing or empty values disable admin access. The server
+rejects malformed values and configurations that reuse the beta token.
+Keep both tokens server-side. For a future production deployment, add the
+admin value to the existing VPS `.env` and to the Next.js server-only
+environment once Phase 2 is ready. Compose injects the value when the API
+container is recreated. The backend strips both tokens from the solver
+environment. Keep the API behind HTTPS and exclude Authorization headers
+from proxy logs.
+
+| Credential | `GET /health` | Existing beta endpoints | `/admin/*` |
+| --- | --- | --- | --- |
+| None or invalid | Public | 401 in production | 401 |
+| Beta token | Public | Allowed | 401 |
+| Configured admin token | Public | 401 | Read access |
+
+Local development still allows beta requests without a token when
+`BACKEND_API_TOKEN` is unset. A configured admin bearer token still cannot
+authorize beta routes in that mode. Admin responses use JSON and
+`Cache-Control: private, no-store`, including errors. Error responses use
+`{"error":"…"}`. An invalid ID or malformed path returns 400, rejected
+credentials return 401, an unknown job or route returns 404, and an
+unexpected read error returns a generic 500. The admin API exposes no
+operations that modify jobs.
+
+```sh
+export BACKEND_API_TOKEN=local-beta-placeholder
+export ADMIN_BACKEND_API_TOKEN=local-admin-placeholder
+npm start
+# In a second terminal, set ADMIN_BACKEND_API_TOKEN to the same local value.
+curl -fsS -H "Authorization: Bearer $ADMIN_BACKEND_API_TOKEN" http://127.0.0.1:3001/admin/overview
+curl -fsS -H "Authorization: Bearer $ADMIN_BACKEND_API_TOKEN" \
+  http://127.0.0.1:3001/admin/jobs/9f9600f5-2596-449d-8c64-c8e9599592ab
+```
+
+### GET /admin/overview
+
+Returns one snapshot. The server status is `ok` (HTTP 200), `starting`,
+`stopping`, or `unavailable` (HTTP 503 with the same snapshot shape).
+`observedAt` is the UTC time the response snapshot was assembled.
+`uptimeSeconds` is Node process uptime, which may be fractional.
+
+```json
+{
+  "server": { "status": "ok", "observedAt": "2026-01-01T12:00:03.000Z", "uptimeSeconds": 231.6 },
+  "resources": {
+    "cpu": { "scope": "cgroup-v2", "usageCores": 1.25, "capacityCores": 2 },
+    "memory": { "scope": "cgroup-v2", "usageBytes": 104857600, "limitBytes": null },
+    "disk": { "scope": "jobs-filesystem", "totalBytes": 10737418240, "availableBytes": 8589934592 }
+  },
+  "scheduler": { "occupiedSlots": 0, "maxConcurrentTasks": 2, "queueDepth": 0, "maxQueuedTasks": 20 },
+  "jobCounts": { "running": 0, "queued": 0, "completed": 1, "failed": 0, "cancelled": 0, "total": 1 },
+  "recentJobs": [
+    {
+      "id": "9f9600f5-2596-449d-8c64-c8e9599592ab", "taskName": "Example", "solverType": "walrus",
+      "status": "completed", "createdAt": "2026-01-01T12:00:00.000Z", "startedAt": "2026-01-01T12:00:00.100Z",
+      "finishedAt": "2026-01-01T12:00:02.100Z", "queueWaitMs": 100, "executionMs": 2000, "exitCode": 0
+    }
+  ]
+}
+```
+
+The last completed resource sample is read from memory. Sampling runs every
+two seconds while admin access is enabled. CPU and memory are scoped to the
+Linux v2 cgroup containing the API process, which includes its solver
+children. CPU usage is the delta in cgroup CPU time divided by elapsed
+monotonic time, in cores. It can exceed 1 and is `null` until there are two
+usable samples. CPU capacity is the smaller of a finite local quota and the
+effective CPU-set count when both are available. An unlimited quota
+contributes no numeric limit. Memory reports cgroup usage and the finite
+local cgroup limit in bytes. An ancestor cgroup can impose a tighter quota
+or memory limit than the values reported here.
+
+Unavailable values are `null`. On platforms without a visible v2 cgroup,
+CPU and memory values and their scopes are `null`. Disk reports total and
+available bytes from the filesystem containing `JOBS_DIR`, including
+availability on non-Linux hosts that support filesystem stats. It measures
+filesystem capacity rather than the size of job files.
+
+`jobCounts` covers the recovered in-memory registry. Its `running` count can
+differ from occupied slots while a job starts, stops, or finalizes.
+`recentJobs` contains up to 50 entries ordered by descending `createdAt`,
+with missing dates last and IDs breaking ties. This endpoint reads no job
+artifacts. Job durations are milliseconds. A queued job's wait advances
+until it starts or finishes. A running job's execution time advances until
+it finishes. An unknown start, finish, or creation time can make the
+corresponding duration `null`. A cancelled job that never started has no
+execution duration. Task names are recorded for new submissions with one
+unambiguous active `TASK NAME` header up to 200 characters. Historical jobs
+without recorded metadata may have a null name or solver type.
+
+### GET /admin/jobs/:id
+
+Returns the same job fields as overview, plus an `error` object with a safe
+`code` and `message`, or `null`. Treat codes as display hints. Error
+messages omit raw solver arguments and OS paths. Existing UUID directories
+with missing, invalid, or unreadable state can still return artifact
+previews with status `unknown`. These directories are excluded from the
+overview registry.
+
+```json
+{
+  "job": {
+    "id": "9f9600f5-2596-449d-8c64-c8e9599592ab", "taskName": "Example", "solverType": "walrus",
+    "status": "completed", "createdAt": "2026-01-01T12:00:00.000Z", "startedAt": "2026-01-01T12:00:00.100Z",
+    "finishedAt": "2026-01-01T12:00:02.100Z", "queueWaitMs": 100, "executionMs": 2000, "exitCode": 0, "error": null
+  },
+  "artifacts": {
+    "configuration": { "exists": true, "preview": "TASK NAME: Example\n", "sizeBytes": 19, "truncated": false },
+    "result": { "exists": true, "preview": "", "sizeBytes": 0, "truncated": false },
+    "logs": { "exists": false, "preview": null, "sizeBytes": null, "truncated": false }
+  }
+}
+```
+
+The configuration and result previews read up to 256 KiB each from the
+start of their files. The log preview reads up to 64 KiB from the tail.
+`sizeBytes` is the file size observed before that artifact's read. The
+three reads are independent and a running solver can append or truncate
+data during a request. A short read can yield a shorter preview, flagged
+as truncated relative to the observed size. Empty files have an empty
+string preview. Missing files have a null preview and size. Windows-1251
+configuration uploads are decoded using their recorded encoding. Historical
+configurations without saved encoding, results, and logs use UTF-8. A partial
+multibyte character or legacy text without encoding metadata may display a
+replacement character. The underlying bytes and beta responses are preserved.
+
+Run `npm test` for admin HTTP, sampler, and backend regression tests.
+`npm run test:docker` also checks admin authentication, previews, and live
+resource collection with the Linux solver image.
+
 ## Queue, health, and recovery
 
 `MAX_CONCURRENT_TASKS` is a positive integer, default **2**. One Node instance

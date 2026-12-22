@@ -8,7 +8,9 @@ const { spawn, execFile } = require('child_process');
 const { promisify } = require('util');
 const { randomUUID } = require('crypto');
 const multer = require('multer');
-const { createTokenAuth } = require('./auth');
+const { createTokenAuth, createAdminAuth } = require('./auth');
+const { createAdminRouter } = require('./admin');
+const { createResourceSampler } = require('./resource-monitor');
 
 const execFileAsync = promisify(execFile);
 const upload = multer({ limits: { fileSize: 5 * 1024 * 1024 } });
@@ -70,6 +72,16 @@ function selectTaskInConfig(configText, taskName) {
   });
   if (!found) throw new Error(`TASK NAME:${taskName} not found in config`);
   return `${lines.join('\r\n')}\r\n`;
+}
+
+function adminMetadata(configText, encoding) {
+  const headers = /^[\t ]*TASK NAME[\t ]*:[\t ]*([^\r\n]*)\r?$/gm;
+  const name = headers.exec(configText)?.[1]?.trim();
+  const unique = name && name.length <= 200 && !headers.exec(configText);
+  const configEncoding = encoding === 'win1251' ? 'win1251' : 'utf8';
+  const taskName = !unique ? null : configEncoding === 'win1251'
+    ? new TextDecoder('windows-1251').decode(Buffer.from(name, 'latin1')) : name;
+  return { taskName, configEncoding };
 }
 
 async function readTail(filePath, maxBytes) {
@@ -164,7 +176,8 @@ function createApp(options = {}) {
   const rootDir = options.rootDir || __dirname;
   const platform = options.platform || process.platform;
   const env = options.env || process.env;
-  const authenticate = createTokenAuth(env);
+  const authenticateAdmin = createAdminAuth(env);
+  const authenticate = createTokenAuth(env, env.ADMIN_BACKEND_API_TOKEN);
   const jobsDir = path.resolve(options.jobsDir || env.JOBS_DIR || path.join(rootDir, 'jobs'));
   const maxConcurrentTasks = positiveIntegerSetting(env, 'MAX_CONCURRENT_TASKS', 2);
   const maxQueuedTasks = positiveIntegerSetting(env, 'MAX_QUEUED_TASKS', 20);
@@ -177,8 +190,21 @@ function createApp(options = {}) {
   const admissions = new Set();
   let preparing = 0;
   let stopping = false;
+  let readiness = 'starting';
   let shutdownPromise;
   const app = express();
+  const resourceSampler = env.ADMIN_BACKEND_API_TOKEN
+    ? createResourceSampler(jobsDir, { platform, ...options.resourceMonitor }) : null;
+  app.use('/admin', createAdminRouter({
+    authenticate: authenticateAdmin,
+    jobsDir, tasks, taskIdPattern: TASK_ID_RE,
+    files: { config: CONFIG_FILE, result: RESULT_FILE, log: LOG_FILE },
+    status: () => stopping ? 'stopping' : readiness,
+    scheduler: () => ({
+      occupiedSlots: active.size, maxConcurrentTasks, queueDepth: queue.length, maxQueuedTasks,
+    }),
+    resources: () => resourceSampler?.snapshot(),
+  }));
   // Authenticate before parsing bodies, reading task state, or accepting uploads.
   // Protect future endpoints by default; GET /health is the sole public route.
   app.use(authenticate);
@@ -204,7 +230,7 @@ function createApp(options = {}) {
     }
   })();
   // Also used by startup; attach a handler immediately for embedded callers.
-  ready.catch(() => {});
+  ready.then(() => { readiness = 'ok'; }, () => { readiness = 'unavailable'; });
   app.use(async (req, res, next) => {
     try {
       await ready;
@@ -225,7 +251,9 @@ function createApp(options = {}) {
     const args = ['-cfgname', configPath, '-logresult', resultPath, '-exitondone'];
     const logStream = fs.createWriteStream(path.join(task.dir, LOG_FILE), { flags: 'a' });
     const solverEnv = { ...process.env };
-    delete solverEnv.BACKEND_API_TOKEN;
+    for (const key of Object.keys(solverEnv)) {
+      if (['BACKEND_API_TOKEN', 'ADMIN_BACKEND_API_TOKEN'].includes(key.toUpperCase())) delete solverEnv[key];
+    }
     const child = spawn(walrusPath, args, {
       env: solverEnv,
       cwd: path.dirname(walrusPath),
@@ -366,6 +394,7 @@ function createApp(options = {}) {
         await fsp.mkdir(jobDir);
         await fsp.writeFile(path.join(jobDir, CONFIG_FILE), finalConfig.endsWith('\n') ? finalConfig : `${finalConfig}\r\n`, encoding === 'win1251' ? 'binary' : 'utf8');
         task = { id, dir: jobDir, status: 'queued', pid: null, createdAt: nowIso(), startedAt: null, finishedAt: null, exitCode: null, error: null, child: null, walrusPath };
+        task.adminMetadata = adminMetadata(finalConfig, encoding);
         await writeState(task);
         tasks.set(id, task);
         queue.push(task);
@@ -433,7 +462,10 @@ function createApp(options = {}) {
       for (const id of await fsp.readdir(jobsDir)) {
         if (!TASK_ID_RE.test(id)) continue;
         const state = await readStateIfValid(path.join(jobsDir, id));
-        if (state) output.push({ id, ...state });
+        if (state) {
+          const { adminMetadata: _adminMetadata, ...betaState } = state;
+          output.push({ id, ...betaState });
+        }
       }
       output.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       return res.json(output);
@@ -446,6 +478,7 @@ function createApp(options = {}) {
   app.locals.shutdown = () => {
     if (shutdownPromise) return shutdownPromise;
     stopping = true;
+    resourceSampler?.stop();
     shutdownPromise = (async () => {
       await ready;
       await Promise.allSettled([...admissions]);

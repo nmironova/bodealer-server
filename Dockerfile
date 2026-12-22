@@ -13,7 +13,7 @@ ARG LINUX_SOLVER_DIR=exes/linux
 COPY ${LINUX_SOLVER_DIR}/ /app/exes/linux/
 COPY scripts/check-linux-architecture.sh scripts/check-linux-runtime.sh /app/scripts/
 RUN sh /app/scripts/check-linux-runtime.sh /app/exes/linux
-COPY server.js auth.js ./
+COPY server.js auth.js admin.js resource-monitor.js ./
 COPY test/ ./test/
 RUN mkdir -p /app/jobs && chown -R node:node /app
 ENV NODE_ENV=production PORT=3001 JOBS_DIR=/app/jobs \
