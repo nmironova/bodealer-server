@@ -76,7 +76,8 @@ jobs:
             "$deploy_script" "$VPS_COMPOSE_PROJECT" "$GITHUB_SHA"
           git archive --format=tar "$GITHUB_SHA" -- \
             .dockerignore Dockerfile docker-compose.yml package.json package-lock.json \
-            auth.js server.js exes/linux scripts/check-linux-architecture.sh scripts/check-linux-runtime.sh test |
+            auth.js server.js admin.js resource-monitor.js exes/linux \
+            scripts/check-linux-architecture.sh scripts/check-linux-runtime.sh test  |
             ssh -T -i "$ssh_dir/key" -p "$VPS_SSH_PORT" -l "$VPS_SSH_USER" \
               -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
               -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
